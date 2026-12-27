@@ -255,15 +255,17 @@ public final class EmakiCoreLibPlugin extends JavaPlugin implements LogMessagesP
             lifecycle = new CorePluginLifecycle(this::finalizeCoreRuntimeAsync);
             corePluginLifecycle = lifecycle;
         }
-        lifecycle.shutdownAsync(15L, TimeUnit.SECONDS).whenComplete((report, throwable) -> {
-            if (throwable != null) {
-                getLogger().warning("CoreLib async shutdown failed: " + AsyncFailures.describe(throwable));
-            } else if (report != null && !report.clean()) {
-                getLogger().warning("CoreLib async shutdown was incomplete: pendingFiles="
-                        + report.pendingFileOperations()
-                        + ", shutdownFailures=" + report.fileFailures().size()
-                        + ", schedulerTerminated=" + report.schedulerTerminated());
+        try {
+            CorePluginLifecycle.ShutdownReport report = lifecycle.shutdown(15L, TimeUnit.SECONDS);
+            if (!report.clean()) {
+                getLogger().warning("CoreLib shutdown incomplete: pendingFiles="
+                        + report.pendingFileOperations() + ", schedulerTerminated=" + report.schedulerTerminated());
+                report.fileFailures().forEach(failure ->
+                        getLogger().log(java.util.logging.Level.WARNING, "CoreLib shutdown failure", failure));
             }
+        } catch (RuntimeException failure) {
+            getLogger().log(java.util.logging.Level.WARNING, "CoreLib shutdown failed", AsyncFailures.unwrap(failure));
+        } finally {
             asyncFileService = null;
             asyncYamlFiles = null;
             asyncTaskScheduler = null;
@@ -274,7 +276,7 @@ public final class EmakiCoreLibPlugin extends JavaPlugin implements LogMessagesP
                     getLogger().info("EmakiCoreLib stopped.");
                 }
             }
-        });
+        }
     }
 
     @Override

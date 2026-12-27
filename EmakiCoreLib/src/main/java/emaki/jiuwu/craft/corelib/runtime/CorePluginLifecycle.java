@@ -49,7 +49,6 @@ public final class CorePluginLifecycle {
     private State state = State.NEW;
     private AsyncFileService fileService;
     private AsyncTaskScheduler taskScheduler;
-    private ShutdownReport lastReport = new ShutdownReport(true, true, 0, List.of());
     private CompletableFuture<ShutdownReport> shutdownFuture;
 
     public CorePluginLifecycle() {
@@ -91,35 +90,51 @@ public final class CorePluginLifecycle {
         return true;
     }
 
-    public synchronized CompletableFuture<ShutdownReport> shutdownAsync(long timeout, TimeUnit unit) {
-        Objects.requireNonNull(unit, "unit");
-        if (shutdownFuture != null) {
-            return shutdownFuture;
-        }
-        state = State.QUIESCING;
-        long timeoutNanos = Math.max(1L, unit.toNanos(timeout));
-        Map<String, Future<?>> dependents = new LinkedHashMap<>(dependentShutdowns);
-        dependentShutdowns.clear();
-        CompletableFuture<ShutdownReport> created = new CompletableFuture<>();
-        shutdownFuture = created;
-        Thread finalizer = new Thread(
-                () -> finalizeShutdown(timeoutNanos, dependents, created),
-                "emaki-corelib-shutdown-finalizer"
-        );
-        finalizer.setDaemon(true);
-        try {
-            finalizer.start();
-        } catch (Throwable throwable) {
-            ShutdownReport report = new ShutdownReport(false, false,
-                    fileService == null ? 0 : fileService.pendingWriteCount(), List.of(throwable));
-            finishShutdown(created, report);
-        }
-        return created;
+    public CompletableFuture<ShutdownReport> shutdownAsync(long timeout, TimeUnit unit) {
+        return beginShutdown(timeout, unit, true);
     }
 
-    public synchronized ShutdownReport shutdown(long timeout, TimeUnit unit) {
-        shutdownAsync(timeout, unit);
-        return lastReport;
+    // Paper closes the plugin class loader as soon as onDisable returns.
+    // Never hold this monitor while waiting for dependents or the existing finalizer.
+    public ShutdownReport shutdown(long timeout, TimeUnit unit) {
+        return beginShutdown(timeout, unit, false).copy()
+                .orTimeout(Math.max(1L, unit.toNanos(timeout)), TimeUnit.NANOSECONDS).join();
+    }
+
+    private CompletableFuture<ShutdownReport> beginShutdown(long timeout, TimeUnit unit, boolean async) {
+        Objects.requireNonNull(unit, "unit");
+        long timeoutNanos = Math.max(1L, unit.toNanos(timeout));
+        Map<String, Future<?>> dependents;
+        CompletableFuture<ShutdownReport> created;
+        synchronized (this) {
+            if (shutdownFuture != null) {
+                return shutdownFuture;
+            }
+            state = State.QUIESCING;
+            dependents = new LinkedHashMap<>(dependentShutdowns);
+            dependentShutdowns.clear();
+            shutdownFuture = created = new CompletableFuture<>();
+        }
+        Runnable finalizeTask = () -> {
+            try {
+                finalizeShutdown(timeoutNanos, dependents, created);
+            } catch (Throwable failure) {
+                created.completeExceptionally(failure);
+            }
+        };
+        if (!async) {
+            finalizeTask.run();
+        } else {
+            try {
+                Thread finalizer = new Thread(finalizeTask, "emaki-corelib-shutdown-finalizer");
+                finalizer.setDaemon(true);
+                finalizer.start();
+            } catch (Throwable failure) {
+                finishShutdown(created, new ShutdownReport(false, false,
+                        fileService == null ? 0 : fileService.pendingWriteCount(), List.of(failure)));
+            }
+        }
+        return created;
     }
 
     private void finalizeShutdown(long timeoutNanos,
@@ -239,7 +254,6 @@ public final class CorePluginLifecycle {
 
     private synchronized void finishShutdown(CompletableFuture<ShutdownReport> completion,
             ShutdownReport report) {
-        lastReport = report;
         state = State.CLOSED;
         completion.complete(report);
     }
